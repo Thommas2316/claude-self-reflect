@@ -181,8 +181,16 @@ impl FileWatcher {
 
         let chunk_count = chunks.len();
 
+        // A transcript that grew since the last pass: embed and store only the
+        // chunks past the ones already imported, as Engine::import_file does.
+        let prev_count = self.storage.get_imported_chunk_count(file_path)?;
+        if chunk_count <= prev_count {
+            self.storage.mark_file_imported(file_path, chunk_count)?;
+            return Ok(());
+        }
+
         // Batch embed and store
-        for batch in chunks.chunks(BATCH_SIZE) {
+        for batch in chunks[prev_count..].chunks(BATCH_SIZE) {
             let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
             let emb = self.embeddings.clone();
             let embeddings = tokio::task::spawn_blocking(move || {

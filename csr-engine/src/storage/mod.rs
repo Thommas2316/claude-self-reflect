@@ -782,6 +782,40 @@ mod tests {
     }
 
     #[test]
+    fn reinserting_a_chunk_does_not_orphan_fts_rows() {
+        use crate::import::ConversationChunk;
+        let storage = Storage::open_memory().unwrap();
+        let mut chunk = ConversationChunk {
+            id: "chunk-1".into(),
+            conversation_id: "conv-1".into(),
+            project_name: "proj".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            content: "first wording about zebras".into(),
+            message_count: 1,
+            summary: None,
+            author: crate::provenance::Speaker::User,
+        };
+        storage.insert_chunk(&chunk, &[0.1; 384]).unwrap();
+        chunk.content = "second wording about giraffes".into();
+        for _ in 0..3 {
+            storage.insert_chunk(&chunk, &[0.2; 384]).unwrap();
+        }
+        let conn = storage.conn.lock().unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM chunks"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM chunk_embeddings"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM chunks_fts"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'zebras'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'giraffes'"),
+            1
+        );
+    }
+
+    #[test]
     fn chunk_provenance_roundtrip() {
         use crate::import::ConversationChunk;
         use crate::provenance::{ChunkProvenance, Speaker};

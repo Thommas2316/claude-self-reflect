@@ -147,9 +147,19 @@ fn bytes_to_vec(bytes: &[u8]) -> Vec<f32> {
 }
 
 pub fn insert_chunk(conn: &Connection, chunk: &ConversationChunk, embedding: &[f32]) -> Result<()> {
+    // Upsert, not INSERT OR REPLACE: a replace deletes the row and gives it a new
+    // rowid, which orphans the chunks_fts row keyed on the old one. Re-importing a
+    // growing transcript then left one dead FTS row per chunk per pass.
     conn.execute(
-        "INSERT OR REPLACE INTO chunks (id, conversation_id, project_name, timestamp, content, message_count, summary)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO chunks (id, conversation_id, project_name, timestamp, content, message_count, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            project_name = excluded.project_name,
+            timestamp = excluded.timestamp,
+            content = excluded.content,
+            message_count = excluded.message_count,
+            summary = excluded.summary",
         params![
             chunk.id,
             chunk.conversation_id,
@@ -162,11 +172,12 @@ pub fn insert_chunk(conn: &Connection, chunk: &ConversationChunk, embedding: &[f
     )?;
 
     conn.execute(
-        "INSERT OR REPLACE INTO chunk_embeddings (chunk_id, embedding) VALUES (?1, ?2)",
+        "INSERT INTO chunk_embeddings (chunk_id, embedding) VALUES (?1, ?2)
+         ON CONFLICT(chunk_id) DO UPDATE SET embedding = excluded.embedding",
         params![chunk.id, vec_to_bytes(embedding)],
     )?;
 
-    // Insert into FTS index
+    // Insert into FTS index (the chunk's rowid is stable, so this replaces in place)
     conn.execute(
         "INSERT OR REPLACE INTO chunks_fts (rowid, content) VALUES (
             (SELECT rowid FROM chunks WHERE id = ?1), ?2
