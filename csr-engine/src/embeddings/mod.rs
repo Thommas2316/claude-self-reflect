@@ -5,6 +5,19 @@ use std::sync::Mutex;
 use anyhow::Result;
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 
+/// Documents per ONNX run. fastembed's default is 256, each batch padded to its
+/// longest sequence; one large call then allocates gigabytes.
+const EMBED_BATCH: usize = 16;
+
+/// ONNX Runtime's CPU arena keeps its high-water mark for the life of the
+/// process, so a daemon that once embedded a big batch holds that memory while
+/// idle. With the arena off, each run's buffers go back to the allocator.
+/// Set CSR_ORT_ARENA=1 to turn the arena back on.
+fn cpu_provider() -> fastembed::ExecutionProviderDispatch {
+    let arena = std::env::var("CSR_ORT_ARENA").is_ok_and(|v| v == "1");
+    ort::ep::CPU::default().with_arena_allocator(arena).build()
+}
+
 /// Wraps fastembed for 384-dim all-MiniLM-L6-v2 embeddings.
 /// Thread-safe via Mutex (TextEmbedding::embed requires &mut self).
 pub struct EmbeddingEngine {
@@ -36,6 +49,7 @@ impl EmbeddingEngine {
             }
             let options = InitOptions::new(EmbeddingModel::AllMiniLML6V2)
                 .with_cache_dir(cache_dir.clone())
+                .with_execution_providers(vec![cpu_provider()])
                 .with_show_download_progress(true);
             match TextEmbedding::try_new(options) {
                 Ok(model) => {
@@ -59,7 +73,7 @@ impl EmbeddingEngine {
             .model
             .lock()
             .map_err(|e| anyhow::anyhow!("embedding lock: {e}"))?;
-        let embeddings = model.embed(docs, None)?;
+        let embeddings = model.embed(docs, Some(EMBED_BATCH))?;
         Ok(embeddings)
     }
 

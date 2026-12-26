@@ -877,6 +877,7 @@ dependencies = [
  "hnsw_rs",
  "memmap2",
  "notify",
+ "ort",
  "ratatui",
  "regex",
  "reqwest",

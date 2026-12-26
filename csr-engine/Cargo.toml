@@ -8,6 +8,8 @@ description = "Claude Self-Reflect: Rust MCP server with embedded vector search"
 # ~1.6: rmcp 1.7 moved Content/RawResource and made structs non-exhaustive — migration deferred (see #203)
 rmcp = { version = "~1.6", features = ["server", "transport-io", "macros", "elicitation"] }
 fastembed = "5.9"
+# Named only to configure the CPU execution provider; pinned to the ort fastembed links.
+ort = { version = "=2.0.0-rc.12", default-features = false }
 memmap2 = "0.9"
 rusqlite = { version = "0.40", features = ["bundled", "vtab"] }
 notify = "8"
