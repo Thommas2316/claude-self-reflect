@@ -8,7 +8,7 @@ description = "Claude Self-Reflect: Rust MCP server with embedded vector search"
 # ~1.6: rmcp 1.7 moved Content/RawResource and made structs non-exhaustive — migration deferred (see #203)
 rmcp = { version = "~1.6", features = ["server", "transport-io", "macros", "elicitation"] }
 fastembed = "5.9"
-hnsw_rs = "0.3"
+memmap2 = "0.9"
 rusqlite = { version = "0.40", features = ["bundled", "vtab"] }
 notify = "8"
 tokio = { version = "1", features = ["full"] }
@@ -42,6 +42,7 @@ crossterm = "0.29"
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
+hnsw_rs = "0.3"
 
 [[bench]]
 name = "spike_bench"

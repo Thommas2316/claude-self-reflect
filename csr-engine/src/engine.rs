@@ -17,6 +17,12 @@ fn log_timing(line: &str) {
     crate::telemetry::append_timing_line(line);
 }
 
+/// Above this many missing chunks the index is backfilled by one table scan
+/// instead of per-row lookups.
+const BULK_BACKFILL_THRESHOLD: usize = 20_000;
+/// During a bulk backfill, flush the index every this many rows.
+const BACKFILL_FLUSH_EVERY: usize = 20_000;
+
 /// Orchestrates all subsystems: storage, embeddings, search, import, and MCP.
 #[derive(Clone)]
 pub struct Engine {
@@ -60,143 +66,131 @@ impl Engine {
         // Compute index cache directory alongside the database
         let index_dir = db_path.parent().unwrap_or(Path::new(".")).join("index");
 
-        // Fast O(1) counts for staleness check (~1ms)
         let chunk_count = storage.count_chunk_embeddings()?;
         let reflection_count = storage.count_reflection_embeddings()?;
         let t_count = t0.elapsed();
 
-        // Try loading from disk cache first
-        let search = if let Some(cached) =
-            SearchEngine::load_from_disk(&index_dir, chunk_count, reflection_count)
-        {
-            let t_total = t0.elapsed();
-            let startup_line = format!(
-                "CSR startup: storage={:.0}ms embed={:.0}ms cache_load={:.0}ms total={:.0}ms ({} chunks, cached)",
-                t_storage.as_secs_f64() * 1000.0,
-                (t_embed - t_storage).as_secs_f64() * 1000.0,
-                (t_total - t_count).as_secs_f64() * 1000.0,
-                t_total.as_secs_f64() * 1000.0,
-                chunk_count,
-            );
-            eprintln!("{}", startup_line);
-            log_timing(&startup_line);
-            tracing::info!(
-                chunks = chunk_count,
-                reflections = reflection_count,
-                "search index loaded from cache"
-            );
-            // Reconcile HNSW cache with DB:
-            // 1. Blank orphan entries (deleted from DB since last dump)
-            // 2. Backfill missing entries (added to DB since last dump)
-            let mut search = cached;
-            if let Ok(db_ids) = storage.load_all_reflection_ids() {
-                let db_id_set: std::collections::HashSet<&str> =
-                    db_ids.iter().map(|s| s.as_str()).collect();
-                let blanked = search.blank_orphan_reflections(&db_id_set);
-                if blanked > 0 {
-                    tracing::info!(blanked, "blanked orphan reflection entries in HNSW cache");
-                }
+        // Open the on-disk index. The vectors are memory-mapped, not read, so this
+        // costs one pass over the id file and no heap proportional to the corpus.
+        let mut search = match SearchEngine::open(&index_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to open search index; starting in memory");
+                SearchEngine::new(0)
+            }
+        };
+        let t_open = t0.elapsed();
 
-                // Backfill reflections that exist in DB but not in HNSW
-                let missing: Vec<&str> = db_id_set
-                    .iter()
-                    .filter(|id| !search.has_reflection(id))
-                    .copied()
-                    .collect();
-                if !missing.is_empty() {
-                    if let Ok(all_vecs) = storage.load_all_reflection_vectors() {
-                        let mut added = 0;
-                        for (id, vec) in &all_vecs {
-                            if missing.contains(&id.as_str()) {
-                                search.insert_reflection(id.clone(), vec.clone());
-                                added += 1;
-                            }
+        // Reconcile reflections with the DB (small table).
+        if let Ok(db_ids) = storage.load_all_reflection_ids() {
+            let db_id_set: std::collections::HashSet<&str> =
+                db_ids.iter().map(|s| s.as_str()).collect();
+            let blanked = search.blank_orphan_reflections(&db_id_set);
+            if blanked > 0 {
+                tracing::info!(blanked, "removed orphan reflections from the index");
+            }
+            if db_id_set.iter().any(|id| !search.has_reflection(id)) {
+                if let Ok(all_vecs) = storage.load_all_reflection_vectors() {
+                    let mut added = 0;
+                    for (id, vec) in all_vecs {
+                        if !search.has_reflection(&id) {
+                            search.insert_reflection(id, vec);
+                            added += 1;
                         }
-                        if added > 0 {
-                            tracing::info!(added, "backfilled missing reflections into HNSW cache");
-                        }
+                    }
+                    if added > 0 {
+                        tracing::info!(added, "added missing reflections to the index");
                     }
                 }
             }
+        }
 
-            // Backfill chunks added to DB since the last dump (additive drift).
-            // Cheap ID probe first; only load the (large) vector set if something is
-            // actually missing. This is what lets a stale-but-additive cache load in
-            // ~ms instead of triggering a full HNSW rebuild (~tens of seconds).
+        // Reconcile chunks with the DB. Equal counts are taken as "in sync": the
+        // id probe below reads every chunk id, which short-lived processes (hooks,
+        // one-shot commands) should not pay for on every start.
+        let mut backfilled = 0usize;
+        if search.chunk_count() != chunk_count {
             if let Ok(db_chunk_ids) = storage.load_all_chunk_ids() {
-                let missing: std::collections::HashSet<&str> = db_chunk_ids
+                let orphaned = search.blank_orphan_chunks(db_chunk_ids.iter().map(|s| s.as_str()));
+                if orphaned > 0 {
+                    tracing::info!(orphaned, "removed orphan chunks from the index");
+                }
+                let missing: Vec<&str> = db_chunk_ids
                     .iter()
-                    .filter(|id| !search.has_chunk(id))
                     .map(|s| s.as_str())
+                    .filter(|id| !search.has_chunk(id))
                     .collect();
-                if !missing.is_empty() {
-                    if let Ok(all_vecs) = storage.load_all_chunk_vectors() {
-                        let mut added = 0;
-                        for (id, vec) in &all_vecs {
-                            if missing.contains(id.as_str()) {
-                                search.insert_chunk(id.clone(), vec.clone());
-                                added += 1;
+                if missing.len() > BULK_BACKFILL_THRESHOLD {
+                    // Most of the table is missing (first start, or a new index
+                    // format): stream it once instead of doing point lookups.
+                    // Flushed in batches so the unflushed part stays small.
+                    let res = storage.for_each_chunk_vector(|id, vec| {
+                        if !search.has_chunk(&id) {
+                            search.insert_chunk(id, vec);
+                            backfilled += 1;
+                            if backfilled.is_multiple_of(BACKFILL_FLUSH_EVERY) {
+                                if let Err(e) =
+                                    search.dump_to_disk(&index_dir, chunk_count, reflection_count)
+                                {
+                                    tracing::warn!(error = %e, "index flush during backfill failed");
+                                }
                             }
                         }
-                        if added > 0 {
-                            tracing::info!(added, "backfilled missing chunks into HNSW cache");
+                    });
+                    if let Err(e) = res {
+                        tracing::warn!(error = %e, "chunk backfill scan failed (non-fatal)");
+                    }
+                } else {
+                    // A few rows drifted: fetch only those vectors.
+                    for batch in missing.chunks(1000) {
+                        match storage.load_chunk_vectors_by_ids(batch) {
+                            Ok(vecs) => {
+                                for (id, vec) in vecs {
+                                    search.insert_chunk(id, vec);
+                                    backfilled += 1;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "chunk backfill failed (non-fatal)");
+                                break;
+                            }
                         }
                     }
                 }
+                if backfilled > 0 {
+                    tracing::info!(backfilled, "added missing chunks to the index");
+                }
             }
-            search
-        } else {
-            // Cache miss — rebuild from SQLite vectors
-            tracing::info!("building search index from stored vectors");
-
-            let chunk_vecs = storage.load_all_chunk_vectors()?;
-            let t_load = t0.elapsed();
-
-            let estimated_size = (chunk_vecs.len() + 1000).max(10_000);
-            let mut search = SearchEngine::new(estimated_size);
-            for (id, vec) in &chunk_vecs {
-                search.insert_chunk(id.clone(), vec.clone());
-            }
-            let reflection_vecs = storage.load_all_reflection_vectors()?;
-            for (id, vec) in &reflection_vecs {
-                search.insert_reflection(id.clone(), vec.clone());
-            }
-            let t_hnsw = t0.elapsed();
-
-            // Re-query counts right before dump to minimize staleness window (E-1)
+        }
+        if search.is_dirty() {
             let chunk_count = storage.count_chunk_embeddings().unwrap_or(chunk_count);
             let reflection_count = storage
                 .count_reflection_embeddings()
                 .unwrap_or(reflection_count);
-            // Dump to disk for next startup
             if let Err(e) = search.dump_to_disk(&index_dir, chunk_count, reflection_count) {
-                tracing::warn!(error = %e, "failed to cache HNSW index (non-fatal)");
+                tracing::warn!(error = %e, "failed to persist search index (non-fatal)");
             }
-            let t_total = t0.elapsed();
+        }
 
-            tracing::info!(
-                chunks = chunk_vecs.len(),
-                reflections = reflection_vecs.len(),
-                "search index rebuilt and cached"
-            );
-            let startup_line = format!(
-                "CSR startup: storage={:.0}ms embed={:.0}ms vectors={:.0}ms hnsw={:.0}ms dump={:.0}ms total={:.0}ms ({} chunks, rebuilt)",
-                t_storage.as_secs_f64() * 1000.0,
-                (t_embed - t_storage).as_secs_f64() * 1000.0,
-                (t_load - t_count).as_secs_f64() * 1000.0,
-                (t_hnsw - t_load).as_secs_f64() * 1000.0,
-                (t_total - t_hnsw).as_secs_f64() * 1000.0,
-                t_total.as_secs_f64() * 1000.0,
-                chunk_vecs.len(),
-            );
-            eprintln!("{}", startup_line);
-            log_timing(&startup_line);
+        let t_total = t0.elapsed();
+        let startup_line = format!(
+            "CSR startup: storage={:.0}ms embed={:.0}ms cache_load={:.0}ms total={:.0}ms ({} chunks, cached)",
+            t_storage.as_secs_f64() * 1000.0,
+            (t_embed - t_storage).as_secs_f64() * 1000.0,
+            (t_open - t_count).as_secs_f64() * 1000.0,
+            t_total.as_secs_f64() * 1000.0,
+            search.chunk_count(),
+        );
+        eprintln!("{}", startup_line);
+        log_timing(&startup_line);
+        tracing::info!(
+            chunks = search.chunk_count(),
+            reflections = search.reflection_count(),
+            backfilled,
+            "search index ready"
+        );
 
-            search
-        };
-
-        // Clean stale numbered HNSW files from previous sessions (crash resilience).
-        // Acquire exclusive lock to avoid racing with concurrent dump_to_disk writers.
+        // Remove numbered HNSW files left by earlier releases.
         if let Ok(lock_file) = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -206,7 +200,6 @@ impl Engine {
             if fs2::FileExt::lock_exclusive(&lock_file).is_ok() {
                 crate::search::cleanup_stale_index_files(&index_dir);
             }
-            // lock released on drop
         }
 
         Ok(Self {

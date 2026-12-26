@@ -240,6 +240,35 @@ pub fn load_all_reflection_ids(conn: &Connection) -> Result<Vec<String>> {
         .map_err(|e| anyhow::anyhow!("{}", e))
 }
 
+/// Visit every stored chunk vector one row at a time, without collecting them.
+pub fn for_each_chunk_vector(conn: &Connection, mut f: impl FnMut(String, Vec<f32>)) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT chunk_id, embedding FROM chunk_embeddings")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let bytes = row.get_ref(1)?.as_blob()?;
+        f(id, bytes_to_vec(bytes));
+    }
+    Ok(())
+}
+
+/// Load the vectors of the given chunk IDs (IDs with no stored vector are skipped).
+pub fn load_chunk_vectors_by_ids(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<Vec<(String, Vec<f32>)>> {
+    let mut stmt = conn.prepare("SELECT embedding FROM chunk_embeddings WHERE chunk_id = ?1")?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let bytes = row.get_ref(0)?.as_blob()?;
+            out.push((id.to_string(), bytes_to_vec(bytes)));
+        }
+    }
+    Ok(out)
+}
+
 /// Load just the chunk IDs (no vectors) — cheap probe for incremental backfill.
 pub fn load_all_chunk_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT chunk_id FROM chunk_embeddings")?;

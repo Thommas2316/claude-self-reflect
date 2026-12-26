@@ -114,6 +114,18 @@ impl Storage {
         queries::insert_reflection(&conn, id, content, tags, embedding)
     }
 
+    /// Visit every stored chunk vector one row at a time (holds the connection
+    /// lock for the duration; the callback must not call back into storage).
+    pub fn for_each_chunk_vector(&self, f: impl FnMut(String, Vec<f32>)) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        queries::for_each_chunk_vector(&conn, f)
+    }
+
+    pub fn load_chunk_vectors_by_ids(&self, ids: &[&str]) -> Result<Vec<(String, Vec<f32>)>> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        queries::load_chunk_vectors_by_ids(&conn, ids)
+    }
+
     pub fn load_all_chunk_ids(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         queries::load_all_chunk_ids(&conn)
